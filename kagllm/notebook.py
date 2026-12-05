@@ -209,24 +209,20 @@ SERVER_CELL = _SERVER_CELL.replace("__SERVER_ARGS_SNIPPET__", SERVER_ARGS_SNIPPE
     "__SERVER_LOG_PATTERN__", repr(SERVER_LOG_PATTERN)
 )
 
-TUNNEL_CELL = """print("[kagllm] stage tunnel", flush=True)
-check = requests.get(LOCAL_URL + "/v1/models", headers={"Authorization": "Bearer invalid-test-key"}, timeout=10)
-assert check.status_code in (401, 403), "The server accepted a wrong API key; refusing to expose it."
+ARBITER_CELL = """print("[kagllm] stage arbiter", flush=True)
+import threading
 
+# Five accounts race for one port on the 186 host, and only one `ssh -R` can bind it. Claiming
+# it here — before the model download — means the four losers exit in seconds instead of
+# burning a full model load worth of GPU quota. Whoever holds the port owns the pool slot.
 SSH_HOST = SECRETS.get("ssh_host")
 SSH_USER = SECRETS.get("ssh_user") or "ubuntu"
 SSH_PORT = int(SECRETS.get("ssh_port") or 22)
 SSH_REMOTE_PORT = int(SECRETS.get("ssh_remote_port") or 0)
 SSH_KEY = SECRETS.get("ssh_private_key")
-stopping = False
-ssh_proc = None
-BASE_URL = None
-
 if not (SSH_HOST and SSH_KEY and SSH_REMOTE_PORT):
     raise RuntimeError("No reverse-tunnel config in the secrets dataset; ngrok is not used any more.")
 
-# The remote port on the server is the arbiter: only one machine can bind it, so whoever
-# keeps the ssh session alive past the grace window owns the pool slot.
 if not shutil.which("ssh"):
     subprocess.run(["apt-get", "update", "-qq"], check=False)
     subprocess.run(["apt-get", "install", "-y", "-qq", "openssh-client"], check=False)
@@ -240,17 +236,14 @@ SSH_OPTS = ["-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/d
 SSH_DEST = f"{SSH_USER}@{SSH_HOST}"
 SSH_FWD = ["ssh", "-N"] + SSH_OPTS + ["-R", f"127.0.0.1:{SSH_REMOTE_PORT}:127.0.0.1:{PORT}", SSH_DEST]
 
-first = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-time.sleep(15)
-if first.poll() is not None:
-    err = (first.stderr.read() or b"").decode("utf-8", "replace").strip()
-    raise RuntimeError(
-        f"reverse tunnel to {SSH_DEST}:{SSH_REMOTE_PORT} refused (another machine owns the port?): {err[-400:]}"
-    )
+stopping = False
+ssh_proc = None
+TUNNEL_FAILS = 0
 
 
 def supervise_tunnel():
-    global ssh_proc
+    # Keep the reverse tunnel up for the whole session; give up only when the port is taken.
+    global ssh_proc, TUNNEL_FAILS
     ssh_proc = first
     while not stopping:
         try:
@@ -262,14 +255,46 @@ def supervise_tunnel():
         print(f"[kagllm] ssh tunnel exited rc={rc}, reconnecting in 5 s", flush=True)
         time.sleep(5)
         try:
-            ssh_proc = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except Exception as e:
             print("[kagllm] ssh tunnel error:", e, flush=True)
-            return
+            TUNNEL_FAILS += 1
+            continue
+        time.sleep(10)
+        if proc.poll() is not None:
+            TUNNEL_FAILS += 1
+            err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
+            print(f"[kagllm] tunnel re-bind refused ({TUNNEL_FAILS}): {err[-300:]}", flush=True)
+        else:
+            TUNNEL_FAILS = 0
+            ssh_proc = proc
+            print("[kagllm] tunnel back up", flush=True)
 
 
+first = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+_start = time.time()
+while time.time() - _start < 8:  # a refused bind kills ssh almost immediately
+    if first.poll() is not None:
+        err = (first.stderr.read() or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"reverse tunnel to {SSH_DEST}:{SSH_REMOTE_PORT} refused (another machine owns the port?): {err[-400:]}"
+        )
+    time.sleep(0.5)
+if first.poll() is not None:
+    err = (first.stderr.read() or b"").decode("utf-8", "replace").strip()
+    raise RuntimeError(
+        f"reverse tunnel to {SSH_DEST}:{SSH_REMOTE_PORT} refused (another machine owns the port?): {err[-400:]}"
+    )
 threading.Thread(target=supervise_tunnel, daemon=True).start()
 BASE_URL = f"http://127.0.0.1:{SSH_REMOTE_PORT}/v1"
+print(f"[kagllm] stage arbiter won port {SSH_REMOTE_PORT}", flush=True)"""
+
+TUNNEL_CELL = """print("[kagllm] stage tunnel", flush=True)
+check = requests.get(LOCAL_URL + "/v1/models", headers={"Authorization": "Bearer invalid-test-key"}, timeout=10)
+assert check.status_code in (401, 403), "The server accepted a wrong API key; refusing to expose it."
+
+if ssh_proc is None or ssh_proc.poll() is not None:
+    raise RuntimeError("the reverse tunnel claimed at startup is gone; another machine may own the port now.")
 print("[kagllm] reverse tunnel up via", SSH_DEST, flush=True)
 print("Base URL:", BASE_URL, flush=True)"""
 
@@ -280,6 +305,9 @@ READY = True
 GPU_QUERY = ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"]
 while server.poll() is None:
     time.sleep(15)
+    if TUNNEL_FAILS >= 6:  # ~90 s of failed re-binds: the port belongs to another machine now
+        print("[kagllm] reverse tunnel is gone for good; ending the run instead of burning GPU quota", flush=True)
+        break
     try:
         rows = subprocess.check_output(GPU_QUERY, text=True).strip().splitlines()
         print("[kagllm] gpu " + " | ".join(",".join(v.strip() for v in row.split(",")) for row in rows), flush=True)
@@ -563,7 +591,7 @@ def build(
     """The notebook JSON for one deploy."""
     settings = settings_cell(repo, file, name, ctx, deployed_at, use_public_cache, llama_from, public_repo)
     return _to_notebook([
-        settings, SETUP_CELL, SECRETS_CELL, STOP_WATCHER_CELL, LLAMA_CELL, MODEL_CELL, SERVER_CELL, TUNNEL_CELL, KEEP_ALIVE_CELL
+        settings, SETUP_CELL, SECRETS_CELL, ARBITER_CELL, STOP_WATCHER_CELL, LLAMA_CELL, MODEL_CELL, SERVER_CELL, TUNNEL_CELL, KEEP_ALIVE_CELL
     ])
 
 
@@ -576,7 +604,7 @@ def build_strata(family: str, model: str, name: str, context: str, retry_context
     skip = "|".join(p for p in (raw, "mmproj") if p) or NO_RAW_FILES  # re-downloading those is cheaper than storing them
     cell = STRATA_CELL.replace("__RAW_PATTERN__", json.dumps(skip))
     return _to_notebook([strata_settings_cell(family, model, name, context, retry_context, deployed_at),
-                        SETUP_CELL, SECRETS_CELL, STOP_WATCHER_CELL, cell, TUNNEL_CELL, KEEP_ALIVE_CELL])
+                        SETUP_CELL, SECRETS_CELL, ARBITER_CELL, STOP_WATCHER_CELL, cell, TUNNEL_CELL, KEEP_ALIVE_CELL])
 
 
 def parse_stage(line: str) -> tuple[str, str] | None:

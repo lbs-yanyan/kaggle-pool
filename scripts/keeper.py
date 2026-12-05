@@ -45,6 +45,9 @@ MAX_SESSION_HOURS = float(os.environ.get("MAX_SESSION_HOURS", "7"))
 RUNNING_GRACE_MIN = float(os.environ.get("RUNNING_GRACE_MIN", "45"))
 WINDOW_START = os.environ.get("WINDOW_START", "03:00")
 WINDOW_END = os.environ.get("WINDOW_END", "23:00")
+# Kaggle gives every account 30 h of GPU per week; stop applying before a session can be
+# cut off mid-flight, so the account keeps a margin for the session already running.
+QUOTA_GUARD_H = float(os.environ.get("QUOTA_GUARD_H", "28"))
 
 POOL_URL = os.environ.get("POOL_URL", "").rstrip("/")
 POOL_TOKEN = os.environ.get("POOL_TOKEN", "")
@@ -125,6 +128,27 @@ def pool(path, payload=None, method="POST"):
         return {}
 
 
+def beat(running):
+    """Tell the pool whether this machine is actually burning GPU time right now."""
+    return pool("/beat", {"machine": MACHINE, "running": bool(running)})
+
+
+def quota_exhausted(usage):
+    """True once this account is close enough to its weekly GPU quota that it must stop applying.
+
+    Kaggle's limit is 30 h/week. Racing for a GPU past 28 h risks having the live session
+    killed mid-answer, so the machine parks itself: it keeps any queued kernel but never
+    pushes a new one until the week rolls over.
+    """
+    if not usage:
+        return False
+    hours = float(usage.get("hours") or 0)
+    if hours < QUOTA_GUARD_H:
+        return False
+    log(f"weekly GPU usage {hours:.2f} h (week {usage.get('week')}) >= guard {QUOTA_GUARD_H:.0f} h: not applying")
+    return True
+
+
 # ------------------------------------------------------------------ kaggle ops
 def kaggle_status():
     out, rc = sh(f"kaggle kernels status {REF}", timeout=180)
@@ -202,10 +226,15 @@ def tick():
     now = time.time()
 
     if not in_window():
-        status = kaggle_status()
-        if status in ("RUNNING", "QUEUED", "NEW_SCRIPT"):
-            log(f"outside window ({WINDOW_START}-{WINDOW_END} BJ), stopping {status} kernel")
-            delete_kernel()
+        # Outside 03:00-23:00 nothing may run. Check for a stray session at most every 10 min
+        # instead of every tick, so five machines do not hammer the Kaggle API all night.
+        if now - float(st.get("last_window_check") or 0) >= 600:
+            st["last_window_check"] = now
+            state_write(st)
+            status = kaggle_status()
+            if status in ("RUNNING", "QUEUED", "NEW_SCRIPT"):
+                log(f"outside window ({WINDOW_START}-{WINDOW_END} BJ), stopping {status} kernel")
+                delete_kernel()
         pool("/release", {"machine": MACHINE, "reason": "outside_window"})
         return
 
@@ -226,9 +255,9 @@ def tick():
                 state_write(st)
         if not url:
             # Another machine may already own the shared tunnel port: drop our session at once.
-            beat = pool("/beat", {"machine": MACHINE})
-            if beat.get("stop"):
-                log(f"pool says stop before we ever served: {beat.get('reason')} holder={beat.get('holder')}")
+            b = beat(True)
+            if b.get("stop"):
+                log(f"pool says stop before we ever served: {b.get('reason')} holder={b.get('holder')}")
                 delete_kernel()
                 st.pop("serving_url", None)
                 st["session_start"] = 0
@@ -255,14 +284,14 @@ def tick():
         claim = pool("/claim", {"machine": MACHINE, "port": REMOTE_PORT, "url": url})
         if claim and claim.get("ok"):
             log(f"SERVING {url} for {served_h:.2f} h (pool holder)")
-            beat = pool("/beat", {"machine": MACHINE})
-            if beat.get("stop"):
-                log(f"pool says stop: {beat.get('reason')}")
+            b = beat(True)
+            if b.get("stop"):
+                log(f"pool says stop: {b.get('reason')}")
                 delete_kernel()
                 st.pop("serving_url", None)
                 st["session_start"] = 0
                 state_write(st)
-                pool("/release", {"machine": MACHINE, "reason": beat.get("reason")})
+                pool("/release", {"machine": MACHINE, "reason": b.get("reason")})
             return
 
         log(f"another machine holds the pool ({claim.get('holder')}), dropping our session")
@@ -273,17 +302,25 @@ def tick():
         return
 
     if status in ("QUEUED", "NEW_SCRIPT"):
+        b = beat(False)
         queued_min = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
         log(f"queued {queued_min:.1f} min (limit {REQUEUE_AFTER_MIN})")
+        if quota_exhausted(b.get("usage")):
+            # A queued kernel that suddenly wins a GPU would blow the remaining quota: drop it.
+            log("over the weekly quota guard, dropping the queued kernel")
+            delete_kernel()
+            return
         if queued_min >= REQUEUE_AFTER_MIN:
             delete_kernel()
             push_kernel(st)
         return
 
     # NONE / COMPLETE / ERROR
-    beat = pool("/beat", {"machine": MACHINE})
-    if beat.get("stop"):
-        log(f"pool says wait: {beat.get('reason')} holder={beat.get('holder')}")
+    b = beat(False)
+    if b.get("stop"):
+        log(f"pool says wait: {b.get('reason')} holder={b.get('holder')}")
+        return
+    if quota_exhausted(b.get("usage")):
         return
     wait = APPLY_EVERY_MIN * 60 * random.uniform(1.0, 2.0)
     since = now - float(st.get("last_apply") or 0)
