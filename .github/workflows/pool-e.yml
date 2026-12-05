@@ -1,0 +1,70 @@
+name: kaggle-pool-E
+
+# Same logic on every machine; only the interval parameters differ.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: kaggle-pool-E
+  cancel-in-progress: false
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: python -m pip install --quiet -r requirements.txt
+
+      - name: Configure Kaggle credentials
+        env:
+          KAGGLE_JSON: ${{ secrets.KAGGLE_JSON_E }}
+        run: |
+          mkdir -p "$HOME/.kaggle"
+          printf '%s' "$KAGGLE_JSON" > "$HOME/.kaggle/kaggle.json"
+          chmod 600 "$HOME/.kaggle/kaggle.json"
+          KEY=$(python -c "import json,os;print(json.load(open(os.path.expanduser('~/.kaggle/kaggle.json')))['key'])")
+          printf '%s' "$KEY" > "$HOME/.kaggle/access_token"
+          chmod 600 "$HOME/.kaggle/access_token"
+          echo "KAGGLE_API_TOKEN=$KEY" >> "$GITHUB_ENV"
+
+      - name: Keep loop (60 s tick)
+        env:
+          MACHINE: E
+          KAGGLE_USER: yifuyanyan
+          KERNEL_SLUG: kagllm-e-qwen3-30b-a3b
+          SSH_REMOTE_PORT: '18206'
+          APPLY_EVERY_MIN: '5'
+          REQUEUE_AFTER_MIN: '11'
+          MAX_SESSION_HOURS: '7'
+          WINDOW_START: '03:00'
+          WINDOW_END: '23:00'
+          POOL_URL: ${{ secrets.POOL_URL }}
+          POOL_TOKEN: ${{ secrets.POOL_TOKEN }}
+        run: |
+          for i in $(seq 1 290); do
+            echo "=== tick $i $(date -u +%H:%M:%S) ==="
+            python scripts/keeper.py || true
+            sleep 60
+          done
+
+      - name: Continue the loop
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/pool-e.yml/dispatches" \
+            -d '{"ref":"main"}'
