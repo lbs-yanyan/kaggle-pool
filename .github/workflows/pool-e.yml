@@ -48,7 +48,7 @@ jobs:
           REQUEUE_AFTER_MIN: '11'
           MAX_SESSION_HOURS: '7'
           QUOTA_GUARD_H: '28'
-          WINDOW_START: '03:00'
+          WINDOW_START: '04:00'
           WINDOW_END: '23:00'
           POOL_URL: ${{ secrets.POOL_URL }}
           POOL_TOKEN: ${{ secrets.POOL_TOKEN }}

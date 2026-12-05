@@ -8,14 +8,14 @@
  *   GET  /state                               -> pool state + per-machine weekly usage
  *
  * Rules:
- *  - window 03:00-23:00 Asia/Shanghai (configurable), outside it nobody may run
+ *  - window 04:00-23:00 Asia/Shanghai (configurable), outside it nobody may run
  *  - a holder keeps the session for max_hours, then must release
  *  - any machine may claim when the pool is free
  *  - every beat with running=true accrues GPU hours for that machine, so keeper.py can
  *    stop applying once an account nears Kaggle's 30 h/week quota
  */
 
-const WINDOW_START_MIN = 3 * 60;
+const WINDOW_START_MIN = 4 * 60;
 const WINDOW_END_MIN = 23 * 60;
 const MAX_SESSION_MS = 7 * 3600 * 1000;
 const IDLE_RELEASE_MS = 20 * 60 * 1000; // holder that stops beating for 20 min loses the slot

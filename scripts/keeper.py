@@ -7,7 +7,7 @@ Every machine runs this exact script; only the interval parameters differ:
   APPLY_EVERY_MIN      how often to try for a GPU (default 5, randomised)
   REQUEUE_AFTER_MIN    delete + re-queue a kernel that has waited this long (default 11)
   MAX_SESSION_HOURS    how long a serving session may live (default 7)
-  WINDOW_START/END     daily window in Asia/Shanghai (default 03:00-23:00)
+  WINDOW_START/END     daily window in Asia/Shanghai (default 04:00-23:00)
 
 The pool coordinator (Cloudflare Worker) decides who may keep a GPU: the first
 machine that brings its tunnel up on 186 wins, the others drop their sessions.
@@ -43,7 +43,7 @@ REQUEUE_AFTER_MIN = float(os.environ.get("REQUEUE_AFTER_MIN", "11"))
 MAX_SESSION_HOURS = float(os.environ.get("MAX_SESSION_HOURS", "7"))
 # A RUNNING notebook still downloads the model before the tunnel exists; never requeue it early.
 RUNNING_GRACE_MIN = float(os.environ.get("RUNNING_GRACE_MIN", "45"))
-WINDOW_START = os.environ.get("WINDOW_START", "03:00")
+WINDOW_START = os.environ.get("WINDOW_START", "04:00")
 WINDOW_END = os.environ.get("WINDOW_END", "23:00")
 # Kaggle gives every account 30 h of GPU per week; stop applying before a session can be
 # cut off mid-flight, so the account keeps a margin for the session already running.
@@ -226,7 +226,7 @@ def tick():
     now = time.time()
 
     if not in_window():
-        # Outside 03:00-23:00 nothing may run. Check for a stray session at most every 10 min
+        # Outside 04:00-23:00 nothing may run. Check for a stray session at most every 10 min
         # instead of every tick, so five machines do not hammer the Kaggle API all night.
         if now - float(st.get("last_window_check") or 0) >= 600:
             st["last_window_check"] = now
