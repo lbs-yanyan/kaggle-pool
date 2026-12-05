@@ -1,3 +1,4 @@
 kaggle>=1.7
 huggingface_hub>=0.25
 requests>=2.31
+six>=1.16
