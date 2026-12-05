@@ -221,6 +221,15 @@ def tick():
                 st["session_start"] = st.get("session_start") or now
                 state_write(st)
         if not url:
+            # Another machine may already own the shared tunnel port: drop our session at once.
+            beat = pool("/beat", {"machine": MACHINE})
+            if beat.get("stop"):
+                log(f"pool says stop before we ever served: {beat.get('reason')} holder={beat.get('holder')}")
+                delete_kernel()
+                st.pop("serving_url", None)
+                st["session_start"] = 0
+                state_write(st)
+                return
             age = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
             log(f"RUNNING but no Base URL yet ({age:.1f} min, grace {RUNNING_GRACE_MIN})")
             if age >= RUNNING_GRACE_MIN:

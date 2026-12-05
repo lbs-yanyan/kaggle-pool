@@ -43,7 +43,7 @@ jobs:
           MACHINE: E
           KAGGLE_USER: yifuyanyan
           KERNEL_SLUG: kagllm-e-qwen3-30b-a3b
-          SSH_REMOTE_PORT: '18206'
+          SSH_REMOTE_PORT: '18205'
           APPLY_EVERY_MIN: '5'
           REQUEUE_AFTER_MIN: '11'
           MAX_SESSION_HOURS: '7'

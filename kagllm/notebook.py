@@ -222,72 +222,55 @@ stopping = False
 ssh_proc = None
 BASE_URL = None
 
-if SSH_HOST and SSH_KEY and SSH_REMOTE_PORT:
-    # Reverse tunnel: this run dials out to your own server, so nothing is published on the internet.
-    if not shutil.which("ssh"):
-        subprocess.run(["apt-get", "update", "-qq"], check=False)
-        subprocess.run(["apt-get", "install", "-y", "-qq", "openssh-client"], check=False)
-    key_path = Path("/tmp/kagllm_tunnel_key")
-    key_path.write_text(SSH_KEY if SSH_KEY.endswith("\\n") else SSH_KEY + "\\n")
-    os.chmod(key_path, 0o600)
-    SSH_OPTS = ["-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
-                "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes", "-o", "LogLevel=ERROR",
-                "-i", str(key_path), "-p", str(SSH_PORT)]
-    SSH_DEST = f"{SSH_USER}@{SSH_HOST}"
-    SSH_FWD = ["ssh", "-N"] + SSH_OPTS + ["-R", f"127.0.0.1:{SSH_REMOTE_PORT}:127.0.0.1:{PORT}", SSH_DEST]
+if not (SSH_HOST and SSH_KEY and SSH_REMOTE_PORT):
+    raise RuntimeError("No reverse-tunnel config in the secrets dataset; ngrok is not used any more.")
 
-    def supervise_tunnel():
-        global ssh_proc
-        while not stopping:
-            try:
-                ssh_proc = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                rc = ssh_proc.wait()
-            except Exception as e:
-                print("[kagllm] ssh tunnel error:", e, flush=True)
-                rc = -1
-            if stopping:
-                return
-            print(f"[kagllm] ssh tunnel exited rc={rc}, reconnecting in 5 s", flush=True)
-            time.sleep(5)
+# The remote port on the server is the arbiter: only one machine can bind it, so whoever
+# keeps the ssh session alive past the grace window owns the pool slot.
+if not shutil.which("ssh"):
+    subprocess.run(["apt-get", "update", "-qq"], check=False)
+    subprocess.run(["apt-get", "install", "-y", "-qq", "openssh-client"], check=False)
+key_path = Path("/tmp/kagllm_tunnel_key")
+key_path.write_text(SSH_KEY if SSH_KEY.endswith("\\n") else SSH_KEY + "\\n")
+os.chmod(key_path, 0o600)
+SSH_OPTS = ["-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes", "-o", "LogLevel=ERROR",
+            "-i", str(key_path), "-p", str(SSH_PORT)]
+SSH_DEST = f"{SSH_USER}@{SSH_HOST}"
+SSH_FWD = ["ssh", "-N"] + SSH_OPTS + ["-R", f"127.0.0.1:{SSH_REMOTE_PORT}:127.0.0.1:{PORT}", SSH_DEST]
 
-    threading.Thread(target=supervise_tunnel, daemon=True).start()
-    probe = ["ssh"] + SSH_OPTS + [
-        SSH_DEST,
-        f"(ss -lnt 2>/dev/null || netstat -lnt 2>/dev/null) | grep -c ':{SSH_REMOTE_PORT} '",
-    ]
-    for _ in range(12):
-        time.sleep(3)
+first = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+time.sleep(15)
+if first.poll() is not None:
+    err = (first.stderr.read() or b"").decode("utf-8", "replace").strip()
+    raise RuntimeError(
+        f"reverse tunnel to {SSH_DEST}:{SSH_REMOTE_PORT} refused (another machine owns the port?): {err[-400:]}"
+    )
+
+
+def supervise_tunnel():
+    global ssh_proc
+    ssh_proc = first
+    while not stopping:
         try:
-            r = subprocess.run(probe, capture_output=True, text=True, timeout=25)
-            if r.stdout.strip() not in ("", "0"):
-                BASE_URL = f"http://127.0.0.1:{SSH_REMOTE_PORT}/v1"
-                break
+            rc = ssh_proc.wait()
+        except Exception:
+            rc = -1
+        if stopping:
+            return
+        print(f"[kagllm] ssh tunnel exited rc={rc}, reconnecting in 5 s", flush=True)
+        time.sleep(5)
+        try:
+            ssh_proc = subprocess.Popen(SSH_FWD, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
-            print("[kagllm] tunnel probe failed:", e, flush=True)
-    if BASE_URL:
-        print("[kagllm] reverse tunnel up via", SSH_DEST, flush=True)
-    else:
-        print("[kagllm] reverse tunnel did not come up; falling back to ngrok", flush=True)
-        stopping = True
-        if ssh_proc is not None:
-            ssh_proc.terminate()
+            print("[kagllm] ssh tunnel error:", e, flush=True)
+            return
 
-if BASE_URL is None:
-    from pyngrok import ngrok
-    from pyngrok.exception import PyngrokError
 
-    ngrok.set_auth_token(NGROK_TOKEN)
-    try:
-        # pyngrok 9 speaks ngrok's v3 endpoints API, which takes a fixed domain as `url` (it refuses `domain`).
-        tunnel = ngrok.connect(addr=PORT, proto="http", **({"url": "https://" + NGROK_DOMAIN} if NGROK_DOMAIN else {}))
-    except PyngrokError as e:
-        if not NGROK_DOMAIN:
-            raise
-        # The model took many minutes to load: a domain ngrok won't give must not throw that away.
-        print(f"[kagllm] ngrok refused your domain {NGROK_DOMAIN}, so this run uses a random URL: {e}", flush=True)
-        tunnel = ngrok.connect(addr=PORT, proto="http")
-    BASE_URL = tunnel.public_url + "/v1"
+threading.Thread(target=supervise_tunnel, daemon=True).start()
+BASE_URL = f"http://127.0.0.1:{SSH_REMOTE_PORT}/v1"
+print("[kagllm] reverse tunnel up via", SSH_DEST, flush=True)
 print("Base URL:", BASE_URL, flush=True)"""
 
 KEEP_ALIVE_CELL = """# Serve until the stop watcher ends llama-server (`kagllm down`) or the run hits its time limit.
