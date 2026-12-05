@@ -41,6 +41,8 @@ NAME = os.environ.get("MODEL_NAME", "qwen3-30b-a3b")
 APPLY_EVERY_MIN = float(os.environ.get("APPLY_EVERY_MIN", "5"))
 REQUEUE_AFTER_MIN = float(os.environ.get("REQUEUE_AFTER_MIN", "11"))
 MAX_SESSION_HOURS = float(os.environ.get("MAX_SESSION_HOURS", "7"))
+# A RUNNING notebook still downloads the model before the tunnel exists; never requeue it early.
+RUNNING_GRACE_MIN = float(os.environ.get("RUNNING_GRACE_MIN", "45"))
 WINDOW_START = os.environ.get("WINDOW_START", "03:00")
 WINDOW_END = os.environ.get("WINDOW_END", "23:00")
 
@@ -220,8 +222,8 @@ def tick():
                 state_write(st)
         if not url:
             age = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
-            log(f"RUNNING but no Base URL yet ({age:.1f} min)")
-            if age >= REQUEUE_AFTER_MIN:
+            log(f"RUNNING but no Base URL yet ({age:.1f} min, grace {RUNNING_GRACE_MIN})")
+            if age >= RUNNING_GRACE_MIN:
                 log("no tunnel in time, re-queueing")
                 delete_kernel()
                 push_kernel(st)
