@@ -59,7 +59,7 @@ jobs:
           done
 
       - name: Continue the loop
-        if: always()
+        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
