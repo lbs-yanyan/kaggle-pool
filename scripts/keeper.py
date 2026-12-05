@@ -129,11 +129,13 @@ def kaggle_status():
 
 
 def last_run_ts():
-    out, _ = sh(f"kaggle kernels list --user {KAGGLE_USER} --search {SLUG}", timeout=180)
-    m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", out)
-    if not m:
-        return None
-    return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    out, _ = sh(f"kaggle kernels list --user {KAGGLE_USER} --search {SLUG} --page-size 50", timeout=180)
+    for line in out.splitlines():
+        if f"{KAGGLE_USER}/{SLUG}" in line:
+            m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+            if m:
+                return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return None
 
 
 def generate_notebook():
@@ -217,7 +219,7 @@ def tick():
                 st["session_start"] = st.get("session_start") or now
                 state_write(st)
         if not url:
-            age = (now - (last_run_ts() or now)) / 60
+            age = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
             log(f"RUNNING but no Base URL yet ({age:.1f} min)")
             if age >= REQUEUE_AFTER_MIN:
                 log("no tunnel in time, re-queueing")
@@ -256,7 +258,7 @@ def tick():
         return
 
     if status in ("QUEUED", "NEW_SCRIPT"):
-        queued_min = (now - (last_run_ts() or now)) / 60
+        queued_min = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
         log(f"queued {queued_min:.1f} min (limit {REQUEUE_AFTER_MIN})")
         if queued_min >= REQUEUE_AFTER_MIN:
             delete_kernel()
