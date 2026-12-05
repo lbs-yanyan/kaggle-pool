@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""One pooled Kaggle machine, driven from GitHub Actions.
+
+Every machine runs this exact script; only the interval parameters differ:
+
+  MACHINE              A|B|C|D|E
+  APPLY_EVERY_MIN      how often to try for a GPU (default 5, randomised)
+  REQUEUE_AFTER_MIN    delete + re-queue a kernel that has waited this long (default 11)
+  MAX_SESSION_HOURS    how long a serving session may live (default 7)
+  WINDOW_START/END     daily window in Asia/Shanghai (default 03:00-23:00)
+
+The pool coordinator (Cloudflare Worker) decides who may keep a GPU: the first
+machine that brings its tunnel up on 186 wins, the others drop their sessions.
+"""
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from kagllm import hf_ops, notebook  # noqa: E402
+
+BJ = timezone(timedelta(hours=8))
+
+MACHINE = os.environ.get("MACHINE", "D").upper()
+KAGGLE_USER = os.environ["KAGGLE_USER"]
+SLUG = os.environ.get("KERNEL_SLUG", f"kagllm-{MACHINE.lower()}-qwen3-30b-a3b")
+REF = f"{KAGGLE_USER}/{SLUG}"
+REMOTE_PORT = int(os.environ.get("SSH_REMOTE_PORT", "18205"))
+
+REPO = os.environ.get("MODEL_REPO", "lmstudio-community/Qwen3-30B-A3B-GGUF")
+FILE = os.environ.get("MODEL_FILE", "Qwen3-30B-A3B-Q4_K_M.gguf")
+NAME = os.environ.get("MODEL_NAME", "qwen3-30b-a3b")
+
+APPLY_EVERY_MIN = float(os.environ.get("APPLY_EVERY_MIN", "5"))
+REQUEUE_AFTER_MIN = float(os.environ.get("REQUEUE_AFTER_MIN", "11"))
+MAX_SESSION_HOURS = float(os.environ.get("MAX_SESSION_HOURS", "7"))
+WINDOW_START = os.environ.get("WINDOW_START", "03:00")
+WINDOW_END = os.environ.get("WINDOW_END", "23:00")
+
+POOL_URL = os.environ.get("POOL_URL", "").rstrip("/")
+POOL_TOKEN = os.environ.get("POOL_TOKEN", "")
+
+TIMEOUT_SECONDS = int(MAX_SESSION_HOURS * 3600) + 600
+STATE_FILE = ROOT / f"state_{MACHINE}.json"
+KERNEL_DIR = ROOT / f"kernel_{MACHINE}"
+OUTPUT_DIR = ROOT / f"out_{MACHINE}"
+
+URL_RE = re.compile(r"Base URL:\s*(https?://[^\s\"'\\,]+)")
+
+
+def log(msg):
+    print(f"[{MACHINE}] {msg}", flush=True)
+
+
+def sh(cmd, timeout=600):
+    log(f"$ {cmd}")
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "", 124
+    out = (p.stdout or "") + (p.stderr or "")
+    if out.strip():
+        print(out.strip()[-3000:], flush=True)
+    return out, p.returncode
+
+
+def state_read():
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except Exception:
+            pass
+    return {"last_apply": 0}
+
+
+def state_write(s):
+    STATE_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+
+def bj_now():
+    return datetime.now(BJ)
+
+
+def minutes_of_day(dt):
+    return dt.hour * 60 + dt.minute
+
+
+def in_window():
+    start = int(WINDOW_START.split(":")[0]) * 60 + int(WINDOW_START.split(":")[1])
+    end = int(WINDOW_END.split(":")[0]) * 60 + int(WINDOW_END.split(":")[1])
+    return start <= minutes_of_day(bj_now()) < end
+
+
+# ---------------------------------------------------------------- pool client
+def pool(path, payload=None, method="POST"):
+    if not POOL_URL:
+        return {}
+    import urllib.request
+
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        POOL_URL + path,
+        data=data,
+        method=method,
+        headers={"authorization": f"Bearer {POOL_TOKEN}", "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        log(f"pool {path} failed: {e}")
+        return {}
+
+
+# ------------------------------------------------------------------ kaggle ops
+def kaggle_status():
+    out, rc = sh(f"kaggle kernels status {REF}", timeout=180)
+    m = re.search(r"KernelWorkerStatus\.(\w+)", out)
+    if m:
+        return m.group(1).upper()
+    return "NONE" if rc != 0 else "UNKNOWN"
+
+
+def last_run_ts():
+    out, _ = sh(f"kaggle kernels list --user {KAGGLE_USER} --search {SLUG}", timeout=180)
+    m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", out)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+def generate_notebook():
+    KERNEL_DIR.mkdir(exist_ok=True)
+    nb = notebook.build(REPO, FILE, NAME, 0, time.time(), True, "auto", hf_ops.PUBLIC_CACHE_REPO)
+    (KERNEL_DIR / f"{SLUG}.ipynb").write_text(nb, encoding="utf-8")
+    meta = {
+        "id": REF,
+        "title": SLUG,
+        "code_file": f"{SLUG}.ipynb",
+        "language": "python",
+        "kernel_type": "notebook",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_internet": True,
+        "dataset_sources": [f"{KAGGLE_USER}/kagllm-secrets"],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [],
+        "docker_image_pinning_type": "original",
+    }
+    (KERNEL_DIR / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def push_kernel(st):
+    generate_notebook()
+    sh(f"kaggle kernels push -p {KERNEL_DIR} -t {TIMEOUT_SECONDS} --accelerator NvidiaTeslaT4", timeout=900)
+    st["last_apply"] = time.time()
+    st["pushes"] = int(st.get("pushes", 0)) + 1
+    state_write(st)
+    log(f"pushed attempt={st['pushes']}")
+
+
+def delete_kernel():
+    sh(f"kaggle kernels delete -y {REF}", timeout=180)
+
+
+def find_url():
+    urls = []
+    out, _ = sh(f"timeout 45 kaggle kernels logs -f {REF}", timeout=90)
+    urls += URL_RE.findall(out)
+    out2, _ = sh(f"kaggle kernels logs {REF}", timeout=180)
+    urls += URL_RE.findall(out2)
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    sh(f"kaggle kernels output {REF} -p {OUTPUT_DIR} -o -q", timeout=300)
+    for p in OUTPUT_DIR.rglob("*"):
+        if p.is_file():
+            try:
+                urls += URL_RE.findall(p.read_text(errors="ignore"))
+            except Exception:
+                pass
+    return urls[-1] if urls else None
+
+
+# ------------------------------------------------------------------- one tick
+def tick():
+    st = state_read()
+    now = time.time()
+
+    if not in_window():
+        status = kaggle_status()
+        if status in ("RUNNING", "QUEUED", "NEW_SCRIPT"):
+            log(f"outside window ({WINDOW_START}-{WINDOW_END} BJ), stopping {status} kernel")
+            delete_kernel()
+        pool("/release", {"machine": MACHINE, "reason": "outside_window"})
+        return
+
+    status = kaggle_status()
+    log(f"status={status}")
+    if status != "RUNNING" and st.get("serving_url"):
+        st.pop("serving_url", None)
+        st["session_start"] = 0
+        state_write(st)
+
+    if status == "RUNNING":
+        url = st.get("serving_url")
+        if not url:
+            url = find_url()
+            if url:
+                st["serving_url"] = url
+                st["session_start"] = st.get("session_start") or now
+                state_write(st)
+        if not url:
+            age = (now - (last_run_ts() or now)) / 60
+            log(f"RUNNING but no Base URL yet ({age:.1f} min)")
+            if age >= REQUEUE_AFTER_MIN:
+                log("no tunnel in time, re-queueing")
+                delete_kernel()
+                push_kernel(st)
+            return
+
+        served_h = (now - float(st.get("session_start") or now)) / 3600
+        if served_h >= MAX_SESSION_HOURS:
+            log(f"session reached {served_h:.2f} h (limit {MAX_SESSION_HOURS}), ending it")
+            delete_kernel()
+            st.pop("serving_url", None)
+            st["session_start"] = 0
+            state_write(st)
+            pool("/release", {"machine": MACHINE, "reason": "max_session"})
+            return
+
+        claim = pool("/claim", {"machine": MACHINE, "port": REMOTE_PORT, "url": url})
+        if claim and claim.get("ok"):
+            log(f"SERVING {url} for {served_h:.2f} h (pool holder)")
+            beat = pool("/beat", {"machine": MACHINE})
+            if beat.get("stop"):
+                log(f"pool says stop: {beat.get('reason')}")
+                delete_kernel()
+                st.pop("serving_url", None)
+                st["session_start"] = 0
+                state_write(st)
+                pool("/release", {"machine": MACHINE, "reason": beat.get("reason")})
+            return
+
+        log(f"another machine holds the pool ({claim.get('holder')}), dropping our session")
+        delete_kernel()
+        st.pop("serving_url", None)
+        st["session_start"] = 0
+        state_write(st)
+        return
+
+    if status in ("QUEUED", "NEW_SCRIPT"):
+        queued_min = (now - (last_run_ts() or now)) / 60
+        log(f"queued {queued_min:.1f} min (limit {REQUEUE_AFTER_MIN})")
+        if queued_min >= REQUEUE_AFTER_MIN:
+            delete_kernel()
+            push_kernel(st)
+        return
+
+    # NONE / COMPLETE / ERROR
+    beat = pool("/beat", {"machine": MACHINE})
+    if beat.get("stop"):
+        log(f"pool says wait: {beat.get('reason')} holder={beat.get('holder')}")
+        return
+    wait = APPLY_EVERY_MIN * 60 * random.uniform(1.0, 2.0)
+    since = now - float(st.get("last_apply") or 0)
+    if since < wait:
+        log(f"next GPU attempt in {(wait - since) / 60:.1f} min")
+        return
+    push_kernel(st)
+
+
+if __name__ == "__main__":
+    tick()

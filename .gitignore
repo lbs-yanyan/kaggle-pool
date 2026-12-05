@@ -1,0 +1,7 @@
+state_*.json
+kernel_*/
+out_*/
+__pycache__/
+*.pyc
+.pool_token
+machines.json
