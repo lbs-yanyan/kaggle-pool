@@ -111,7 +111,11 @@ def pool(path, payload=None, method="POST"):
         POOL_URL + path,
         data=data,
         method=method,
-        headers={"authorization": f"Bearer {POOL_TOKEN}", "content-type": "application/json"},
+        headers={
+            "authorization": f"Bearer {POOL_TOKEN}",
+            "content-type": "application/json",
+            "user-agent": "kaggle-pool-keeper/1.0",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
