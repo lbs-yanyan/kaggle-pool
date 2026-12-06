@@ -52,6 +52,12 @@ QUOTA_GUARD_H = float(os.environ.get("QUOTA_GUARD_H", "28"))
 POOL_URL = os.environ.get("POOL_URL", "").rstrip("/")
 POOL_TOKEN = os.environ.get("POOL_TOKEN", "")
 
+# Authoritative arbitration: the shared reverse tunnel on 186. Pool/KV metadata
+# can go stale on quota-exhausted days; this SSH probe never lies.
+SSH_HOST = os.environ.get("SSH_HOST", "43.143.234.186")
+SSH_USER = os.environ.get("SSH_USER", "ubuntu")
+SSH_KEY_B64 = os.environ.get("SSH_KEY_B64", "")
+
 TIMEOUT_SECONDS = int(MAX_SESSION_HOURS * 3600) + 600
 STATE_FILE = ROOT / f"state_{MACHINE}.json"
 KERNEL_DIR = ROOT / f"kernel_{MACHINE}"
@@ -131,6 +137,37 @@ def pool(path, payload=None, method="POST"):
 def beat(running):
     """Tell the pool whether this machine is actually burning GPU time right now."""
     return pool("/beat", {"machine": MACHINE, "running": bool(running)})
+
+
+def port_busy():
+    """True if someone owns the shared 18205 tunnel on 186. Returns None if unknown.
+
+    Uses the SSH key injected as a Secret, so it needs no KV and no new public port.
+    Only the tunnel owner can bind 18205, so this is the real pool arbiter.
+    """
+    if not SSH_KEY_B64:
+        return None
+    import base64
+    import tempfile as _tf
+    try:
+        with _tf.NamedTemporaryFile("w", suffix="_key", delete=False) as f:
+            f.write(base64.b64decode(SSH_KEY_B64).decode())
+            os.chmod(f.name, 0o600)
+            key_path = f.name
+        try:
+            out, rc = sh(
+                f"ssh -i {key_path} -o StrictHostKeyChecking=no -o ConnectTimeout=10 "
+                f"-o BatchMode=yes {SSH_USER}@{SSH_HOST} "
+                f"\"ss -lnt | grep -c ':{REMOTE_PORT} '\"",
+                timeout=30,
+            )
+            if rc == 0:
+                return out.strip().splitlines()[-1].strip() != "0"
+        finally:
+            os.unlink(key_path)
+    except Exception as e:
+        log(f"port probe failed: {e}")
+    return None
 
 
 def quota_exhausted(usage):
@@ -239,7 +276,11 @@ def tick():
         return
 
     status = kaggle_status()
-    log(f"status={status}")
+    serving = bool(st.get("serving_url"))
+    # Authoritative port probe. If 18205 is held, exactly one machine is serving;
+    # everyone else must back off, regardless of what the pool metadata says.
+    busy = port_busy() if not serving else False
+    log(f"status={status} serving={serving} port_busy={busy}")
     if status != "RUNNING" and st.get("serving_url"):
         st.pop("serving_url", None)
         st["session_start"] = 0
@@ -251,13 +292,19 @@ def tick():
             url = find_url()
             if url:
                 st["serving_url"] = url
-                st["session_start"] = st.get("session_start") or now
+                # The 7 h limit must survive a GitHub runner restart (fresh workspace).
+                # Kaggle's lastRunTime is the authoritative session start; the local
+                # value is only a cache. Take the earlier of the two.
+                local_start = float(st.get("session_start") or 0)
+                kaggle_start = last_run_ts() or 0
+                candidates = [t for t in (local_start, kaggle_start) if t > 0]
+                st["session_start"] = min(candidates) if candidates else now
                 state_write(st)
         if not url:
             # Another machine may already own the shared tunnel port: drop our session at once.
             b = beat(True)
-            if b.get("stop"):
-                log(f"pool says stop before we ever served: {b.get('reason')} holder={b.get('holder')}")
+            if b.get("stop") or busy:
+                log(f"pool says stop before we ever served: {b.get('reason')} holder={b.get('holder')} port_busy={busy}")
                 delete_kernel()
                 st.pop("serving_url", None)
                 st["session_start"] = 0
@@ -271,7 +318,10 @@ def tick():
                 push_kernel(st)
             return
 
-        served_h = (now - float(st.get("session_start") or now)) / 3600
+        # Recompute from Kaggle's lastRunTime as a fallback so a lost local state
+        # cannot reset the 7 h clock mid-session.
+        start = min([t for t in (float(st.get("session_start") or 0), last_run_ts() or 0) if t > 0] or [now])
+        served_h = (now - start) / 3600
         if served_h >= MAX_SESSION_HOURS:
             log(f"session reached {served_h:.2f} h (limit {MAX_SESSION_HOURS}), ending it")
             delete_kernel()
@@ -310,6 +360,15 @@ def tick():
 
     if status in ("QUEUED", "NEW_SCRIPT"):
         b = beat(False)
+        # One active notebook is enough. Back off if the pool says stop OR the
+        # shared 18205 tunnel is held by the serving machine.
+        if b.get("stop") or busy:
+            log(f"pool says stop (holder={b.get('holder')}, reason={b.get('reason')}, port_busy={busy}), dropping queued kernel")
+            delete_kernel()
+            st.pop("serving_url", None)
+            st["session_start"] = 0
+            state_write(st)
+            return
         queued_min = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
         log(f"queued {queued_min:.1f} min (limit {REQUEUE_AFTER_MIN})")
         if quota_exhausted(b.get("usage")):
@@ -324,8 +383,8 @@ def tick():
 
     # NONE / COMPLETE / ERROR
     b = beat(False)
-    if b.get("stop"):
-        log(f"pool says wait: {b.get('reason')} holder={b.get('holder')}")
+    if b.get("stop") or busy:
+        log(f"pool says wait: {b.get('reason')} holder={b.get('holder')} port_busy={busy}")
         return
     if quota_exhausted(b.get("usage")):
         return
