@@ -301,17 +301,19 @@ def tick():
                 st["session_start"] = min(candidates) if candidates else now
                 state_write(st)
         if not url:
-            # Another machine may already own the shared tunnel port: drop our session at once.
+            # Another machine may own the shared tunnel port. But on a fresh runner
+            # (no local state) we may simply not have found our own Base URL yet, so
+            # give the full grace period before dropping a RUNNING session.
             b = beat(True)
-            if b.get("stop") or busy:
-                log(f"pool says stop before we ever served: {b.get('reason')} holder={b.get('holder')} port_busy={busy}")
+            age = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
+            if b.get("stop") and not busy:
+                log(f"pool says stop before we ever served: {b.get('reason')} holder={b.get('holder')}")
                 delete_kernel()
                 st.pop("serving_url", None)
                 st["session_start"] = 0
                 state_write(st)
                 return
-            age = (now - (last_run_ts() or float(st.get("last_apply") or now))) / 60
-            log(f"RUNNING but no Base URL yet ({age:.1f} min, grace {RUNNING_GRACE_MIN})")
+            log(f"RUNNING but no Base URL yet ({age:.1f} min, grace {RUNNING_GRACE_MIN}, port_busy={busy})")
             if age >= RUNNING_GRACE_MIN:
                 log("no tunnel in time, re-queueing")
                 delete_kernel()
