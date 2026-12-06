@@ -294,7 +294,14 @@ def tick():
                 pool("/release", {"machine": MACHINE, "reason": b.get("reason")})
             return
 
-        log(f"another machine holds the pool ({claim.get('holder')}), dropping our session")
+        # A failed /claim (network error, Worker 500, KV quota) must NOT be read as
+        # "somebody else owns the pool". 18205 on 186 is the authoritative arbiter:
+        # if our tunnel is serving, keep the GPU session and retry on the next tick.
+        if not claim or claim.get("error"):
+            log("pool /claim unavailable; keeping session because the 18205 tunnel is authoritative")
+            return
+
+        log(f"another machine holds the pool (holder={claim.get('holder')}, reason={claim.get('reason')}), dropping our session")
         delete_kernel()
         st.pop("serving_url", None)
         st["session_start"] = 0
