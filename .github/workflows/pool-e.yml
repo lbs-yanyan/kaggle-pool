@@ -52,6 +52,7 @@ jobs:
           WINDOW_END: '23:00'
           POOL_URL: ${{ secrets.POOL_URL }}
           POOL_TOKEN: ${{ secrets.POOL_TOKEN }}
+          SSH_KEY_B64: ${{ secrets.SSH_KEY_B64 }}
         run: |
           for i in $(seq 1 290); do
             echo "=== tick $i $(date -u +%H:%M:%S) ==="
